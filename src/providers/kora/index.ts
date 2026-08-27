@@ -10,6 +10,25 @@ import type { UnifiedSession } from "../../types/unified"
 import { logger } from "../../utils/logger"
 import { KORA_PROMPTS } from "./prompts"
 
+/**
+ * The conversation's own date, not the ingest date.
+ *
+ * Kora timestamps a memory when it is written, so a 2023 transcript ingested
+ * today carries today's date and every "when did X happen" question becomes
+ * unanswerable. Benchmarks that supply a session date get it folded into the
+ * memory text instead, which is the only place Kora will keep it.
+ */
+function sessionDate(session: UnifiedSession): string {
+  const meta = session.metadata || {}
+  const formatted = meta.formattedDate
+  if (typeof formatted === "string" && formatted.trim()) return formatted.trim()
+
+  const iso = meta.date
+  if (typeof iso === "string" && iso.trim()) return iso.slice(0, 10)
+
+  return ""
+}
+
 /** Kora parses session_id as a UUID and rejects anything else on the store path. */
 function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
@@ -132,11 +151,16 @@ export class KoraProvider implements Provider {
     session: UnifiedSession,
     options: IngestOptions
   ): Promise<string[]> {
-    const conversation = session.messages
+    const date = sessionDate(session)
+    const body = session.messages
       .map((m) => `${m.speaker || m.role}: ${m.content}`)
       .join("\n")
 
-    if (!conversation.trim()) return []
+    if (!body.trim()) return []
+
+    // Dated the same way as turn mode, and for the same reason: Kora records
+    // when the memory was written, never when the conversation happened.
+    const conversation = date ? `Conversation on ${date}\n${body}` : body
 
     const res = await this.request<KoraExtractResponse>("POST", "/v1/memories/extract", {
       conversation,
@@ -157,12 +181,13 @@ export class KoraProvider implements Provider {
     return ids
   }
 
-  /** Store every message verbatim, preserving speaker and timestamp. */
+  /** Store every message verbatim, preserving speaker and conversation date. */
   private async ingestByTurn(
     session: UnifiedSession,
     options: IngestOptions
   ): Promise<string[]> {
     const ids: string[] = []
+    const date = sessionDate(session)
 
     for (const message of session.messages) {
       const content = message.content?.trim()
@@ -172,9 +197,17 @@ export class KoraProvider implements Provider {
       // participant stated about themselves, and an unattributed line makes
       // "Caroline is a transgender woman" indistinguishable from someone else
       // saying it about her.
+      //
+      // The date is prefixed for a blunter reason: Kora stores a createdAt for
+      // the write, not for the conversation, so ingesting a 2023 transcript
+      // today leaves every memory dated today. A large share of LoCoMo answers
+      // are dates ("7 May 2023"), and without this they are unanswerable no
+      // matter how good retrieval is.
       const speaker = message.speaker || message.role
+      const prefix = date ? `[${date}] ${speaker}` : speaker
+
       const res = await this.request<KoraStoreResponse>("POST", "/v1/memories", {
-        content: `${speaker}: ${content}`,
+        content: `${prefix}: ${content}`,
         type: "MEMORY_TYPE_EPISODIC",
         project_id: options.containerTag,
         // session_id is intentionally omitted. Kora requires a UUID here and

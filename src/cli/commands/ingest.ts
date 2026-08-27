@@ -10,6 +10,7 @@ interface IngestArgs {
   benchmark?: string
   runId: string
   force?: boolean
+  limit?: number
 }
 
 function generateRunId(): string {
@@ -30,6 +31,8 @@ export function parseIngestArgs(args: string[]): IngestArgs | null {
       parsed.benchmark = args[++i]
     } else if (arg === "-r" || arg === "--run-id") {
       parsed.runId = args[++i]
+    } else if (arg === "-l" || arg === "--limit") {
+      parsed.limit = parseInt(args[++i], 10)
     } else if (arg === "--force") {
       parsed.force = true
     }
@@ -53,7 +56,7 @@ export async function ingestCommand(args: string[]): Promise<void> {
   if (!parsed) {
     console.log("Usage:")
     console.log(
-      "  New run:      bun run src/index.ts ingest -p <provider> -b <benchmark> [-r <runId>] [--force]"
+      "  New run:      bun run src/index.ts ingest -p <provider> -b <benchmark> [-r <runId>] [-l <limit>] [--force]"
     )
     console.log("  Continue run: bun run src/index.ts ingest -r <runId>")
     console.log("")
@@ -61,6 +64,7 @@ export async function ingestCommand(args: string[]): Promise<void> {
     console.log(`  -p, --provider   Provider: ${getAvailableProviders().join(", ")}`)
     console.log(`  -b, --benchmark  Benchmark: ${getAvailableBenchmarks().join(", ")}`)
     console.log("  -r, --run-id     Run identifier")
+    console.log("  -l, --limit      Limit total number of questions to ingest")
     console.log("  --force          Clear existing checkpoint and start fresh")
     return
   }
@@ -110,5 +114,6 @@ export async function ingestCommand(args: string[]): Promise<void> {
     benchmark: parsed.benchmark as BenchmarkName,
     runId: parsed.runId,
     force: parsed.force,
+    sampling: parsed.limit ? { mode: "limit", limit: parsed.limit } : undefined,
   })
 }

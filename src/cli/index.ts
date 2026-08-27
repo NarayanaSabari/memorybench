@@ -77,12 +77,19 @@ Available providers for storing and retrieving memories:
                  Extracts memories via LLM, chunks + embeds extracted content, hybrid BM25 + vector search.
                  Requires: OPENAI_API_KEY (for memory extraction via gpt-4o-mini + embeddings)
 
+  kora           Kora - self-hosted memory engine (PostgreSQL + Apache AGE + pgvector)
+                 Graph-backed memories with vector search; ranks on relevance, recency, frequency, and type.
+                 Requires: a running Kora engine. KORA_BASE_URL (default http://localhost:8080),
+                 KORA_API_KEY if the engine was started with KORA_API_KEYS,
+                 KORA_INGEST_MODE=extract|turns (default extract).
+
 Usage:
   -p supermemory    Use Supermemory as the memory provider
   -p mem0           Use Mem0 as the memory provider
   -p zep            Use Zep as the memory provider
   -p filesystem     Use file-based memory (CLAUDE.md style)
   -p rag            Use hybrid RAG memory (OpenClaw/QMD style)
+  -p kora           Use a self-hosted Kora engine
 `)
 }
 

@@ -10,6 +10,11 @@ import type { UnifiedSession } from "../../types/unified"
 import { logger } from "../../utils/logger"
 import { KORA_PROMPTS } from "./prompts"
 
+/** Kora parses session_id as a UUID and rejects anything else on the store path. */
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+}
+
 /** Default endpoint for a locally running Kora engine (REST gateway). */
 const DEFAULT_BASE_URL = "http://localhost:8080"
 
@@ -136,7 +141,11 @@ export class KoraProvider implements Provider {
     const res = await this.request<KoraExtractResponse>("POST", "/v1/memories/extract", {
       conversation,
       project_id: options.containerTag,
-      session_id: session.sessionId,
+      // Only sent when it is a UUID. Kora parses this field and the store path
+      // rejects anything else outright; benchmark session ids are opaque
+      // strings, so passing one through would tie the run to whichever
+      // endpoint happens to ignore it.
+      ...(isUuid(session.sessionId) ? { session_id: session.sessionId } : {}),
     })
 
     const ids = (res.memories || []).map((m) => m.id).filter(Boolean)
@@ -159,12 +168,19 @@ export class KoraProvider implements Provider {
       const content = message.content?.trim()
       if (!content) continue
 
+      // The speaker prefix is deliberate. LoCoMo answers are usually facts one
+      // participant stated about themselves, and an unattributed line makes
+      // "Caroline is a transgender woman" indistinguishable from someone else
+      // saying it about her.
       const speaker = message.speaker || message.role
       const res = await this.request<KoraStoreResponse>("POST", "/v1/memories", {
         content: `${speaker}: ${content}`,
         type: "MEMORY_TYPE_EPISODIC",
         project_id: options.containerTag,
-        session_id: session.sessionId,
+        // session_id is intentionally omitted. Kora requires a UUID here and
+        // rejects the write outright, while benchmark session ids are opaque
+        // strings like "conv-26-q0". The extract path silently ignores a
+        // malformed id, so this asymmetry only shows up on this path.
         tags: [],
       })
 

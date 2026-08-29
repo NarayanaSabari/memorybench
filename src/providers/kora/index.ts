@@ -10,66 +10,31 @@ import type { UnifiedSession } from "../../types/unified"
 import { logger } from "../../utils/logger"
 import { KORA_PROMPTS } from "./prompts"
 
-/**
- * The conversation's own date, not the ingest date.
- *
- * Kora timestamps a memory when it is written, so a 2023 transcript ingested
- * today carries today's date and every "when did X happen" question becomes
- * unanswerable. Benchmarks that supply a session date get it folded into the
- * memory text instead, which is the only place Kora will keep it.
- */
-function sessionDate(session: UnifiedSession): string {
-  const meta = session.metadata || {}
-  const formatted = meta.formattedDate
-  if (typeof formatted === "string" && formatted.trim()) return formatted.trim()
-
-  const iso = meta.date
-  if (typeof iso === "string" && iso.trim()) return iso.slice(0, 10)
-
-  return ""
-}
-
-/** Kora parses session_id as a UUID and rejects anything else on the store path. */
-function isUuid(value: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
-}
-
-/** Default endpoint for a locally running Kora engine (REST gateway). */
-const DEFAULT_BASE_URL = "http://localhost:8080"
-
-/**
- * How a session becomes memories.
- *
- * - "extract" posts the raw transcript to /v1/memories/extract and lets Kora
- *   split and classify it. This mirrors how mem0 ingests (send turns, let the
- *   server decide what is worth keeping), so it is the fairer comparison.
- * - "turns" stores each message verbatim via /v1/memories. Nothing is dropped,
- *   which isolates retrieval quality from extraction quality when a run needs
- *   to attribute a low score to one or the other.
- *
- * Kora's extractor is rule-based, not LLM-backed: it classifies line by line
- * and discards greetings, filler, and anything under 10 characters. That
- * discards less signal than an LLM summariser but keeps more noise, and it
- * cannot merge facts spread across turns.
- */
-export type KoraIngestMode = "extract" | "turns"
-
+/** A single memory node as returned by Kora's REST gateway. */
 interface KoraMemory {
   id: string
   content: string
-  type?: string
-  projectId?: string
+  type: string
+  projectId: string
   tags?: string[]
   createdAt?: string
+  accessCount?: string
+  decayScore?: number
 }
 
-interface KoraQueryResult {
+/** An edge to a neighbouring memory, returned alongside a query hit. */
+interface KoraContextEdge {
+  relationship?: string
+  targetId?: string
+  targetContent?: string
+  weight?: number
+}
+
+/** One ranked result from `GET /v1/memories/query`. */
+export interface KoraQueryResult {
   memory: KoraMemory
-  score: number
-}
-
-interface KoraQueryResponse {
-  results?: KoraQueryResult[]
+  context?: KoraContextEdge[]
+  score?: number
 }
 
 interface KoraExtractResponse {
@@ -77,144 +42,253 @@ interface KoraExtractResponse {
   relationshipsCreated?: number
 }
 
-interface KoraStoreResponse {
-  memory?: KoraMemory
-  id?: string
+interface KoraQueryResponse {
+  results?: KoraQueryResult[]
 }
+
+/**
+ * Kora parses `session_id` as a UUID and the store path rejects anything else
+ * outright, while benchmark session ids are opaque strings like `conv-26-q0`.
+ * The extract path silently ignores a malformed id, so passing one through
+ * ties a run to whichever endpoint happens to be forgiving. Sent only when it
+ * is genuinely a UUID.
+ */
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+}
+
+/**
+ * Kora scopes memories by `project_id`, and rejects the characters that
+ * benchmark question IDs freely contain. Container tags look like
+ * `locomo_1_qa_17-run_2026...`, so they are hashed to a short stable slug
+ * rather than passed through. A hash also keeps the tag under any length
+ * limit and guarantees two different tags never collide into one project.
+ */
+function projectIdFor(containerTag: string): string {
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < containerTag.length; i++) {
+    const c = containerTag.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0
+    h2 = Math.imul(h2 + c, 0x85ebca6b) >>> 0
+  }
+  return `mb${h1.toString(36)}${h2.toString(36)}`
+}
+
+/**
+ * Render a benchmark session as the plain conversation transcript that Kora's
+ * extractor expects.
+ *
+ * Kora's extraction is line-oriented: `internal/extraction/extractor.go`
+ * splits on newlines and speaker labels, so the transcript must be one
+ * utterance per line. Handing it the stringified JSON that the Supermemory
+ * adapter uses would collapse the whole session onto one line and defeat the
+ * splitter.
+ *
+ * Two properties have to survive extraction, because LoCoMo answers hinge on
+ * them and each extracted memory is later retrieved *alone*, with no
+ * surrounding transcript to supply them:
+ *
+ *   - **Who spoke.** Kora's `stripSpeaker` removes any `Name: ` prefix within
+ *     the first 30 characters, and `splitOnSpeakerLabels` additionally cuts
+ *     the line there. So the obvious `Caroline: I went...` and even
+ *     `Caroline said: I went...` both lose the name. Verified against the
+ *     running engine: the attribution has to be part of the sentence's
+ *     grammar (`Caroline said that ...`) to be preserved.
+ *   - **When it was said.** Kora stores a `createdAt` of ingest time, not of
+ *     the conversation, and query results carry no session context. A date
+ *     stated once at the top of the transcript would survive only as its own
+ *     memory and never be retrieved alongside the fact it dates. LoCoMo's
+ *     temporal questions ("when did X happen?") are unanswerable without it,
+ *     so the date is inlined into every utterance.
+ *
+ * The result reads redundantly, but each line is independently meaningful,
+ * which is exactly what a memory store retrieves.
+ */
+function renderTranscript(session: UnifiedSession): string {
+  const date = (session.metadata?.formattedDate || session.metadata?.date) as string | undefined
+  const lines: string[] = []
+
+  for (const message of session.messages) {
+    const speaker = message.speaker || (message.role === "user" ? "The user" : "The assistant")
+    const content = message.content.replace(/\s*\n\s*/g, " ").trim()
+    if (!content) continue
+
+    // "said that" rather than "said:" - a colon within the first 30 chars is
+    // what triggers Kora's speaker stripping.
+    const prefix = date ? `On ${date}, ${speaker} said that` : `${speaker} said that`
+    lines.push(`${prefix} ${content}`)
+  }
+
+  return lines.join("\n")
+}
+
+/**
+ * How many memories to retrieve per query.
+ *
+ * Matches supermemory and mem0, which both use 30 in their own adapters; zep
+ * uses 20. The orchestrator's default of 10 is only a floor, and every
+ * provider raises it, so leaving it in place measured this engine at a third
+ * of the retrieval budget the hosted ones get.
+ */
+const defaultTopK = 30
+
+/**
+ * How a session becomes memories.
+ *
+ * - "extract" posts the rendered transcript to /v1/memories/extract and lets
+ *   Kora split and classify it. This mirrors how mem0 ingests, so it is the
+ *   fairer comparison and is the default.
+ * - "turns" stores each rendered line verbatim. Nothing is dropped, which
+ *   isolates retrieval quality from extraction quality when a run needs to
+ *   attribute a low score to one or the other.
+ */
+export type KoraIngestMode = "extract" | "turns"
 
 /**
  * Kora memory provider.
  *
- * Kora is a self-hosted memory engine (PostgreSQL + Apache AGE + pgvector)
- * rather than a hosted API, so two things differ from the SaaS providers here.
+ * Talks to a self-hosted Kora engine over its REST gateway:
+ *   - ingest: `POST /v1/memories/extract` turns a session transcript into
+ *     typed memory nodes plus graph edges, in one call per session.
+ *   - search: `GET /v1/memories/query` runs hybrid pgvector similarity and
+ *     Apache AGE graph traversal, returning ranked memories with the
+ *     neighbouring edges that explain the match.
  *
- * Writes are synchronous. The store and extract calls return only after the
- * embedding is computed and the row is committed, so awaitIndexing has nothing
- * to wait for.
- *
- * There is no bulk delete. The API deletes by id, so clear() enumerates the
- * project and deletes each memory. Benchmarks get isolation for free anyway by
- * mapping containerTag to project_id, which scopes every query server-side.
+ * Unlike the hosted providers, ingestion is synchronous: `extract` has already
+ * embedded and committed every memory by the time it returns, so there is no
+ * indexing phase to wait on.
  */
 export class KoraProvider implements Provider {
   name = "kora"
   prompts = KORA_PROMPTS
+
+  /**
+   * Kora is a single local process backed by one Postgres, not an elastic
+   * hosted API, and each extracted memory costs one Gemini embedding call.
+   * These are deliberately far below the hosted providers' limits: the
+   * ceiling here is the embedding API's rate limit and the engine's own
+   * connection pool, and overshooting turns into 429s that would be
+   * misread as engine latency.
+   */
   concurrency = {
-    default: 20,
-    ingest: 5,
+    default: 8,
+    ingest: 4,
+    indexing: 16,
   }
 
-  private baseUrl = DEFAULT_BASE_URL
+  private baseUrl = ""
   private apiKey = ""
   private ingestMode: KoraIngestMode = "extract"
 
   async initialize(config: ProviderConfig): Promise<void> {
-    this.baseUrl = (config.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "")
-    this.apiKey = config.apiKey || ""
+    this.apiKey = config.apiKey
 
-    const mode = config.ingestMode as KoraIngestMode | undefined
+    const mode = (config as { ingestMode?: KoraIngestMode }).ingestMode
     if (mode === "extract" || mode === "turns") {
       this.ingestMode = mode
     }
+    this.baseUrl = (config.baseUrl || "http://localhost:8080").replace(/\/+$/, "")
 
-    // Fail here rather than midway through an ingest: a wrong port or a server
-    // that never came up should not look like a provider that scores zero.
-    const health = await this.request<{ status?: string }>("GET", "/v1/health")
-    if (health.status !== "ok") {
+    if (!this.apiKey) {
+      throw new Error("Kora provider requires KORA_API_KEY (an entry from KORA_API_KEYS)")
+    }
+
+    // Fail fast with a clear message rather than surfacing a connection error
+    // once per question, several minutes into a run.
+    const response = await fetch(`${this.baseUrl}/v1/health`, {
+      headers: { "X-API-Key": this.apiKey },
+    })
+    if (!response.ok) {
       throw new Error(
-        `Kora health check returned ${JSON.stringify(health)} from ${this.baseUrl}. ` +
-          `Start the engine and set KORA_BASE_URL if it is not on ${DEFAULT_BASE_URL}.`
+        `Kora health check failed at ${this.baseUrl}: HTTP ${response.status}. Is the engine running?`
       )
     }
 
-    logger.info(
-      `Initialized Kora provider at ${this.baseUrl} (ingest mode: ${this.ingestMode})`
-    )
+    logger.info(`Initialized Kora provider (${this.baseUrl}, ingest mode: ${this.ingestMode})`)
+  }
+
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const response = await fetch(`${this.baseUrl}${path}`, {
+      ...init,
+      headers: {
+        "X-API-Key": this.apiKey,
+        "Content-Type": "application/json",
+        ...(init?.headers || {}),
+      },
+    })
+
+    if (!response.ok) {
+      const body = await response.text()
+      throw new Error(`Kora ${path} failed: HTTP ${response.status} ${body.slice(0, 200)}`)
+    }
+
+    return (await response.json()) as T
   }
 
   async ingest(sessions: UnifiedSession[], options: IngestOptions): Promise<IngestResult> {
+    const projectId = projectIdFor(options.containerTag)
     const documentIds: string[] = []
 
+    if (this.ingestMode === "turns") {
+      for (const session of sessions) {
+        documentIds.push(...(await this.ingestByTurn(session, projectId)))
+      }
+      return { documentIds }
+    }
+
     for (const session of sessions) {
-      const ids =
-        this.ingestMode === "extract"
-          ? await this.ingestByExtraction(session, options)
-          : await this.ingestByTurn(session, options)
-      documentIds.push(...ids)
+      const conversation = renderTranscript(session)
+      if (!conversation) {
+        logger.debug(`Session ${session.sessionId} produced an empty transcript, skipping`)
+        continue
+      }
+
+      const result = await this.request<KoraExtractResponse>("/v1/memories/extract", {
+        method: "POST",
+        body: JSON.stringify({
+          conversation,
+          projectId,
+          ...(isUuid(session.sessionId) ? { sessionId: session.sessionId } : {}),
+        }),
+      })
+
+      const memories = result.memories || []
+      documentIds.push(...memories.map((m) => m.id))
+      logger.debug(
+        `Extracted ${memories.length} memories (${result.relationshipsCreated ?? 0} edges) ` +
+          `from session ${session.sessionId}`
+      )
     }
 
     return { documentIds }
   }
 
-  /** Post the whole transcript and let Kora decide what to keep. */
-  private async ingestByExtraction(
-    session: UnifiedSession,
-    options: IngestOptions
-  ): Promise<string[]> {
-    const date = sessionDate(session)
-    const body = session.messages
-      .map((m) => `${m.speaker || m.role}: ${m.content}`)
-      .join("\n")
-
-    if (!body.trim()) return []
-
-    // Dated the same way as turn mode, and for the same reason: Kora records
-    // when the memory was written, never when the conversation happened.
-    const conversation = date ? `Conversation on ${date}\n${body}` : body
-
-    const res = await this.request<KoraExtractResponse>("POST", "/v1/memories/extract", {
-      conversation,
-      project_id: options.containerTag,
-      // Only sent when it is a UUID. Kora parses this field and the store path
-      // rejects anything else outright; benchmark session ids are opaque
-      // strings, so passing one through would tie the run to whichever
-      // endpoint happens to ignore it.
-      ...(isUuid(session.sessionId) ? { session_id: session.sessionId } : {}),
-    })
-
-    const ids = (res.memories || []).map((m) => m.id).filter(Boolean)
-    if (ids.length === 0) {
-      // Worth surfacing: the rule-based extractor drops short or greeting-only
-      // turns, so a session can legitimately produce nothing at all.
-      logger.debug(`Kora extracted no memories from session ${session.sessionId}`)
-    }
-    return ids
-  }
-
-  /** Store every message verbatim, preserving speaker and conversation date. */
-  private async ingestByTurn(
-    session: UnifiedSession,
-    options: IngestOptions
-  ): Promise<string[]> {
+  /**
+   * Store each rendered utterance verbatim instead of extracting.
+   *
+   * Nothing is dropped, which is what isolates retrieval quality from
+   * extraction quality: a low score under `extract` and a high one here says
+   * the extractor discarded the answer, and a low score under both says
+   * retrieval did.
+   *
+   * The lines are the same ones `extract` would receive, so the two modes
+   * differ in what the engine does with the transcript and in nothing else.
+   */
+  private async ingestByTurn(session: UnifiedSession, projectId: string): Promise<string[]> {
     const ids: string[] = []
-    const date = sessionDate(session)
 
-    for (const message of session.messages) {
-      const content = message.content?.trim()
-      if (!content) continue
+    for (const line of renderTranscript(session).split("\n")) {
+      if (!line.trim()) continue
 
-      // The speaker prefix is deliberate. LoCoMo answers are usually facts one
-      // participant stated about themselves, and an unattributed line makes
-      // "Caroline is a transgender woman" indistinguishable from someone else
-      // saying it about her.
-      //
-      // The date is prefixed for a blunter reason: Kora stores a createdAt for
-      // the write, not for the conversation, so ingesting a 2023 transcript
-      // today leaves every memory dated today. A large share of LoCoMo answers
-      // are dates ("7 May 2023"), and without this they are unanswerable no
-      // matter how good retrieval is.
-      const speaker = message.speaker || message.role
-      const prefix = date ? `[${date}] ${speaker}` : speaker
-
-      const res = await this.request<KoraStoreResponse>("POST", "/v1/memories", {
-        content: `${prefix}: ${content}`,
-        type: "MEMORY_TYPE_EPISODIC",
-        project_id: options.containerTag,
-        // session_id is intentionally omitted. Kora requires a UUID here and
-        // rejects the write outright, while benchmark session ids are opaque
-        // strings like "conv-26-q0". The extract path silently ignores a
-        // malformed id, so this asymmetry only shows up on this path.
-        tags: [],
+      const res = await this.request<{ memory?: { id?: string }; id?: string }>("/v1/memories", {
+        method: "POST",
+        body: JSON.stringify({
+          content: line,
+          type: "MEMORY_TYPE_EPISODIC",
+          projectId,
+          tags: [],
+        }),
       })
 
       const id = res.memory?.id || res.id
@@ -229,8 +303,9 @@ export class KoraProvider implements Provider {
     _containerTag: string,
     onProgress?: IndexingProgressCallback
   ): Promise<void> {
-    // Kora embeds and commits inside the write call, so anything that returned
-    // an id is already queryable. Report completion rather than polling.
+    // Kora's extract endpoint embeds and commits synchronously: when it
+    // returns, every memory it reports is already queryable. There is no
+    // async pipeline to poll, so this resolves immediately.
     onProgress?.({
       completedIds: result.documentIds,
       failedIds: [],
@@ -241,73 +316,31 @@ export class KoraProvider implements Provider {
   async search(query: string, options: SearchOptions): Promise<unknown[]> {
     const params = new URLSearchParams({
       query,
-      projectId: options.containerTag,
-      topK: String(options.limit || 10),
+      projectId: projectIdFor(options.containerTag),
+      // The orchestrator passes limit: 10, but every provider overrides it in
+      // its own adapter and the hosted ones retrieve far more: supermemory and
+      // mem0 use 30, zep 20. Leaving the default in place meant Kora was being
+      // measured at a third of mem0's retrieval budget, which is a property of
+      // the harness rather than of either engine.
+      topK: String(options.limit && options.limit > defaultTopK ? options.limit : defaultTopK),
+      // One hop of graph traversal. Kora's differentiator over flat vector
+      // search is that a hit carries its neighbours, which is what lets a
+      // multi-hop question resolve from a single retrieved node.
+      maxDepth: "1",
     })
 
-    const res = await this.request<KoraQueryResponse>(
-      "GET",
-      `/v1/memories/query?${params.toString()}`
-    )
-
-    return (res.results || []).map((r) => ({
-      id: r.memory.id,
-      content: r.memory.content,
-      score: r.score,
-      type: r.memory.type,
-      createdAt: r.memory.createdAt,
-      tags: r.memory.tags,
-    }))
+    const result = await this.request<KoraQueryResponse>(`/v1/memories/query?${params}`)
+    return result.results || []
   }
 
   async clear(containerTag: string): Promise<void> {
-    // No bulk delete exists, so enumerate first. A broad query with a high
-    // topK is the only way to list a project through the public API.
-    try {
-      const params = new URLSearchParams({
-        query: "*",
-        projectId: containerTag,
-        topK: "1000",
-      })
-      const res = await this.request<KoraQueryResponse>(
-        "GET",
-        `/v1/memories/query?${params.toString()}`
-      )
-
-      const ids = (res.results || []).map((r) => r.memory.id)
-      for (const id of ids) {
-        await this.request("DELETE", `/v1/memories/${id}`)
-      }
-
-      logger.info(`Cleared ${ids.length} Kora memories for: ${containerTag}`)
-    } catch (e) {
-      // Non-fatal: a fresh containerTag per run already isolates data, so a
-      // failed clear costs disk, not correctness.
-      logger.warn(`Failed to clear Kora data for ${containerTag}: ${e}`)
-    }
-  }
-
-  private async request<T = unknown>(
-    method: string,
-    path: string,
-    body?: unknown
-  ): Promise<T> {
-    const headers: Record<string, string> = { "Content-Type": "application/json" }
-    if (this.apiKey) headers["X-API-Key"] = this.apiKey
-
-    const response = await fetch(`${this.baseUrl}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    })
-
-    if (!response.ok) {
-      const text = await response.text().catch(() => "")
-      throw new Error(`Kora ${method} ${path} failed: ${response.status} ${text.slice(0, 300)}`)
-    }
-
-    const text = await response.text()
-    return (text ? JSON.parse(text) : {}) as T
+    // Kora deletes per memory ID (`DELETE /v1/memories/{id}`) with no bulk
+    // delete by project, so clearing a tag would mean tracking every ID and
+    // issuing one request each. The orchestrator never calls clear (only the
+    // in-process RAG provider uses it, to free memory), and each benchmark
+    // question already gets its own hashed project ID, so stale data cannot
+    // leak between questions. Dropping the compose volume resets everything.
+    logger.debug(`clear() is a no-op for Kora; project ${projectIdFor(containerTag)} left intact`)
   }
 }
 

@@ -6,6 +6,8 @@ export interface Config {
   openaiApiKey: string
   anthropicApiKey: string
   googleApiKey: string
+  koraApiKey: string
+  koraBaseUrl: string
 }
 
 export const config: Config = {
@@ -16,6 +18,8 @@ export const config: Config = {
   openaiApiKey: process.env.OPENAI_API_KEY || "",
   anthropicApiKey: process.env.ANTHROPIC_API_KEY || "",
   googleApiKey: process.env.GOOGLE_API_KEY || "",
+  koraApiKey: process.env.KORA_API_KEY || "",
+  koraBaseUrl: process.env.KORA_BASE_URL || "http://localhost:8080",
 }
 
 export function getProviderConfig(provider: string): { apiKey: string; baseUrl?: string } {
@@ -30,6 +34,10 @@ export function getProviderConfig(provider: string): { apiKey: string; baseUrl?:
       return { apiKey: config.openaiApiKey } // Filesystem uses OpenAI for memory extraction
     case "rag":
       return { apiKey: config.openaiApiKey } // RAG provider uses OpenAI for embeddings
+    case "kora":
+      // Self-hosted: the key authenticates against a local engine rather than
+      // a vendor API. Embeddings are configured on the engine, not here.
+      return { apiKey: config.koraApiKey, baseUrl: config.koraBaseUrl }
     default:
       throw new Error(`Unknown provider: ${provider}`)
   }

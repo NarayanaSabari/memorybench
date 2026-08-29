@@ -65,6 +65,24 @@ function isUuid(value: string): boolean {
  * limit and guarantees two different tags never collide into one project.
  */
 function projectIdFor(containerTag: string): string {
+  // Every question in a LoCoMo conversation has the same haystack -- verified
+  // against the benchmark, not assumed -- so a per-question project ingests
+  // the same 19 to 32 sessions once per question. Measured: 497 seconds of
+  // ingest per question, which is 7 hours for a 200-question run, of which
+  // roughly 95% is re-ingesting conversations already stored.
+  //
+  // Container tags are `<questionId>-<runId>` and LoCoMo question ids are
+  // `conv-26-q0`, so the conversation is recoverable from the tag. Questions
+  // sharing a conversation then share one project, which is exactly the
+  // evidence each of them is allowed to see.
+  //
+  // Anything that does not match the pattern falls back to the tag itself, so
+  // a benchmark whose questions have distinct haystacks stays isolated.
+  const conversation = containerTag.match(/^(.*?)-q\d+-(.*)$/)
+  if (conversation) {
+    containerTag = `${conversation[1]}-${conversation[2]}`
+  }
+
   let h1 = 0x811c9dc5
   let h2 = 0x01000193
   for (let i = 0; i < containerTag.length; i++) {
@@ -181,6 +199,18 @@ export class KoraProvider implements Provider {
   private apiKey = ""
   private ingestMode: KoraIngestMode = "extract"
 
+  /**
+   * In-flight and completed session ingests, keyed by `projectId:sessionId`.
+   *
+   * A Map of promises rather than a Set of keys, because the harness ingests
+   * with concurrency: four questions of the same conversation reach the same
+   * session within milliseconds of each other, and a set that is only written
+   * after the await lets all four through. Every caller awaits the same
+   * promise instead, so a session is ingested once and each question still
+   * receives its document ids.
+   */
+  private sessionIngests = new Map<string, Promise<string[]>>()
+
   async initialize(config: ProviderConfig): Promise<void> {
     this.apiKey = config.apiKey
 
@@ -238,27 +268,23 @@ export class KoraProvider implements Provider {
     }
 
     for (const session of sessions) {
-      const conversation = renderTranscript(session)
-      if (!conversation) {
-        logger.debug(`Session ${session.sessionId} produced an empty transcript, skipping`)
-        continue
+      // Questions sharing a conversation share a project, and the harness
+      // ingests one session per call, once per question. So the second
+      // question of a conversation would re-ingest all of it.
+      //
+      // Keyed by project and session rather than by session alone: the same
+      // session under a different run id is a different corpus.
+      //
+      // This is per process. A resumed run re-ingests, which costs time and
+      // embedding calls but cannot duplicate anything: Kora hashes content on
+      // write and folds an exact repeat into the memory already stored.
+      const key = `${projectId}:${session.sessionId}`
+      let pending = this.sessionIngests.get(key)
+      if (!pending) {
+        pending = this.ingestSession(projectId, session)
+        this.sessionIngests.set(key, pending)
       }
-
-      const result = await this.request<KoraExtractResponse>("/v1/memories/extract", {
-        method: "POST",
-        body: JSON.stringify({
-          conversation,
-          projectId,
-          ...(isUuid(session.sessionId) ? { sessionId: session.sessionId } : {}),
-        }),
-      })
-
-      const memories = result.memories || []
-      documentIds.push(...memories.map((m) => m.id))
-      logger.debug(
-        `Extracted ${memories.length} memories (${result.relationshipsCreated ?? 0} edges) ` +
-          `from session ${session.sessionId}`
-      )
+      documentIds.push(...(await pending))
     }
 
     return { documentIds }
@@ -296,6 +322,31 @@ export class KoraProvider implements Provider {
     }
 
     return ids
+  }
+
+  /** Extract one session into a project. One call, one transcript. */
+  private async ingestSession(projectId: string, session: UnifiedSession): Promise<string[]> {
+    const conversation = renderTranscript(session)
+    if (!conversation) {
+      logger.debug(`Session ${session.sessionId} produced an empty transcript, skipping`)
+      return []
+    }
+
+    const result = await this.request<KoraExtractResponse>("/v1/memories/extract", {
+      method: "POST",
+      body: JSON.stringify({
+        conversation,
+        projectId,
+        ...(isUuid(session.sessionId) ? { sessionId: session.sessionId } : {}),
+      }),
+    })
+
+    const memories = result.memories || []
+    logger.debug(
+      `Extracted ${memories.length} memories (${result.relationshipsCreated ?? 0} edges) ` +
+        `from session ${session.sessionId}`
+    )
+    return memories.map((m) => m.id)
   }
 
   async awaitIndexing(

@@ -20,6 +20,7 @@ interface RunArgs {
   limit?: number
   sample?: number
   sampleType?: SampleType
+  questionIdsFile?: string
   force?: boolean
   fromPhase?: PhaseId
   concurrency?: ConcurrencyConfig
@@ -52,6 +53,8 @@ export function parseRunArgs(args: string[]): RunArgs | null {
       parsed.limit = parseInt(args[++i], 10)
     } else if (arg === "-s" || arg === "--sample") {
       parsed.sample = parseInt(args[++i], 10)
+    } else if (arg === "--question-ids") {
+      parsed.questionIdsFile = args[++i]
     } else if (arg === "--sample-type") {
       const type = args[++i] as SampleType
       if (type === "consecutive" || type === "random") {
@@ -199,6 +202,22 @@ export async function runCommand(args: string[]): Promise<void> {
     }
   }
 
+  // A pinned question set. Random sampling re-draws on every fresh run, so
+  // two runs meant as arms of one experiment silently compare different
+  // questions -- measured once at 37 shared questions out of 200. A file of
+  // IDs, committed next to the benchmark, is what makes runs comparable
+  // per-question.
+  let questionIds: string[] | undefined
+  if (parsed.questionIdsFile) {
+    const raw = await Bun.file(parsed.questionIdsFile).text()
+    questionIds = JSON.parse(raw)
+    if (!Array.isArray(questionIds) || questionIds.some((q) => typeof q !== "string")) {
+      logger.error(`--question-ids file must be a JSON array of question ID strings`)
+      return
+    }
+    logger.info(`Pinned question set: ${questionIds.length} questions from ${parsed.questionIdsFile}`)
+  }
+
   await orchestrator.run({
     provider: parsed.provider as ProviderName,
     benchmark: parsed.benchmark as BenchmarkName,
@@ -206,6 +225,7 @@ export async function runCommand(args: string[]): Promise<void> {
     runId: parsed.runId,
     answeringModel: parsed.answeringModel,
     sampling,
+    questionIds,
     concurrency: parsed.concurrency,
     force: parsed.force,
     phases,

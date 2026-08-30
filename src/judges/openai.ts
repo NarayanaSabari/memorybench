@@ -1,4 +1,5 @@
 import { createOpenAI } from "@ai-sdk/openai"
+import { openAICompatibleClient } from "../utils/openai-compatible"
 import { generateText } from "ai"
 import type { Judge, JudgeConfig, JudgeInput, JudgeResult } from "../types/judge"
 import type { ProviderPrompts } from "../types/prompts"
@@ -12,9 +13,7 @@ export class OpenAIJudge implements Judge {
   private client: ReturnType<typeof createOpenAI> | null = null
 
   async initialize(config: JudgeConfig): Promise<void> {
-    this.client = createOpenAI({
-      apiKey: config.apiKey,
-    })
+    this.client = openAICompatibleClient(config.apiKey)
     const modelAlias = config.model || DEFAULT_JUDGE_MODELS.openai
     this.modelConfig = getModelConfig(modelAlias)
     logger.info(

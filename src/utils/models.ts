@@ -9,6 +9,24 @@ export interface ModelConfig {
 }
 
 export const MODEL_CONFIGS: Record<string, ModelConfig> = {
+  // OpenRouter, reached through the OpenAI-compatible client. The provider is
+  // "openai" because that is the wire protocol, not the vendor: OPENROUTER_API_KEY
+  // and OPENROUTER_BASE_URL redirect that client when they are set.
+  //
+  // Added so a run can be judged and answered without a Google key, after the
+  // Gemini project this suite had been using was blocked mid-run.
+  "glm-5.3-flash": {
+    id: "z-ai/glm-5.3-flash",
+    provider: "openai",
+    displayName: "GLM 5.3 Flash (OpenRouter)",
+    supportsTemperature: true,
+    defaultTemperature: 0,
+    maxTokensParam: "maxTokens",
+    // Higher than the 1000 the other entries use: this is a reasoning model
+    // and its thinking is billed and counted against the same ceiling, so a
+    // tight limit truncates the answer rather than the reasoning.
+    defaultMaxTokens: 2000,
+  },
   // OpenAI - Standard models (support temperature)
   "gpt-4o": {
     id: "gpt-4o",

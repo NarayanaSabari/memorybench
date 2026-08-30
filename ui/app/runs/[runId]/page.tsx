@@ -214,13 +214,18 @@ export default function RunDetailPage() {
   // Only count questions that have been evaluated
   const evaluatedQuestions = allQuestions.filter((q) => q.phases.evaluate.status === "completed")
   const failedQuestions = evaluatedQuestions.filter((q) => q.phases.evaluate.label === "incorrect")
+  // report.summary.accuracy is a fraction (0.645); the fallback below and every
+  // other accuracy display in the UI are percentages. Normalise to percent here
+  // so the card does not render 0.645 as "0.6%".
+  const reportAccuracy = report?.summary?.accuracy
   const accuracy =
-    report?.summary?.accuracy ??
-    (evaluatedQuestions.length > 0
-      ? (evaluatedQuestions.filter((q) => q.phases.evaluate.score === 1).length /
-          evaluatedQuestions.length) *
-        100
-      : 0)
+    typeof reportAccuracy === "number"
+      ? reportAccuracy * 100
+      : evaluatedQuestions.length > 0
+        ? (evaluatedQuestions.filter((q) => q.phases.evaluate.score === 1).length /
+            evaluatedQuestions.length) *
+          100
+        : 0
 
   // Find error from failed phases
   const runError = (() => {
